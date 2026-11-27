@@ -203,3 +203,9 @@ This section supplements the maintainer-authored README above. The original text
 - Completing a partial prompt without changing its intent
 - Expanding a vague request with missing constraints
 - Comparing specialist-agent suggestions before inserting one into an editor
+
+---
+
+## Repository navigation
+
+[Alphabetical file index](FILE_INDEX.md)
