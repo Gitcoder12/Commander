@@ -1,5 +1,29 @@
 # Commander ⚡
 
+<!-- BOOK-NAV-START -->
+## Contents
+
+| Chapter | Type |
+|---|---|
+| 01 · [Current Status / Current Version](#current-status-current-version) | Chapter |
+| 02 · [Core idea](#core-idea) | Chapter |
+| 03 · [Agent roles](#agent-roles) | Chapter |
+| 04 · [API](#api) | Chapter |
+| 05 · [`POST /api/suggest`](#post-apisuggest) | Section |
+| 06 · [UX target](#ux-target) | Chapter |
+| 07 · [MVP architecture](#mvp-architecture) | Chapter |
+| 08 · [Run locally](#run-locally) | Chapter |
+| 09 · [Roadmap](#roadmap) | Chapter |
+| 10 · [Phase 1 — Core engine](#phase-1-core-engine) | Section |
+| 11 · [Phase 2 — Editor UX](#phase-2-editor-ux) | Section |
+| 12 · [Phase 3 — Production intelligence](#phase-3-production-intelligence) | Section |
+| 13 · [Phase 4 — Commander becomes a prompt operating layer](#phase-4-commander-becomes-a-prompt-operating-layer) | Section |
+| 14 · [Design principle](#design-principle) | Chapter |
+<!-- BOOK-NAV-END -->
+
+---
+
+
 
 ## Current Status / Current Version
 
@@ -204,8 +228,3 @@ This section supplements the maintainer-authored README above. The original text
 - Expanding a vague request with missing constraints
 - Comparing specialist-agent suggestions before inserting one into an editor
 
----
-
-## Repository navigation
-
-[Alphabetical file index](FILE_INDEX.md)
