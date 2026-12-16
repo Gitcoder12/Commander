@@ -106,8 +106,9 @@ test("provider failures are explicit and never return an empty success", async (
       body: JSON.stringify({ promptPartial: "Build a plan" })
     });
     assert.equal(response.status, 502);
-    assert.deepEqual(await response.json(), { error: "Suggestion providers did not return a usable result" });
-    assert.doesNotMatch(await response.clone().text(), /private provider detail|test-key/);
+    const responseText = await response.text();
+    assert.deepEqual(JSON.parse(responseText), { error: "Suggestion providers did not return a usable result" });
+    assert.doesNotMatch(responseText, /private provider detail|test-key/);
   });
 });
 
