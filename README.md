@@ -209,3 +209,17 @@ This section supplements the maintainer-authored README above. The original text
 ## Repository navigation
 
 [Alphabetical file index](FILE_INDEX.md)
+
+## Engineering magazines & research journals
+
+**Engineering and practitioner magazines**
+- [ACM Queue](https://queue.acm.org/) — production software, architecture and reliability.
+- [IEEE Spectrum](https://spectrum.ieee.org/) — applied AI, computing and engineering.
+- [WIRED](https://www.wired.com/) — emerging technology and human-computer interaction context.
+
+**Peer-reviewed research**
+- [IEEE Transactions on Software Engineering](https://www.computer.org/csdl/journal/ts) — software design, testing and engineering methods.
+- [ACM Transactions on Software Engineering and Methodology](https://dl.acm.org/journal/tosem) — empirical software-engineering research.
+- [ACM Transactions on Computer-Human Interaction](https://dl.acm.org/journal/tochi) — editor interaction, usability and human-computer interaction.
+
+**Reading rule:** connect UX or ranking claims to measured usability tasks and reproducible tests; a publication link is not proof that Commander implements a feature.
