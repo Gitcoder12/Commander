@@ -2,7 +2,7 @@ name: Commander Checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, unified]
   pull_request:
     branches: [main]
 
