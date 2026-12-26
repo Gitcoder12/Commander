@@ -1,8 +1,13 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { AGENTS, buildAgentPrompt } from "./agents.js";
+import { AGENTS, buildAgentPrompt, buildMockSuggestion } from "./agents.js";
+import { renderPlaygroundHtml } from "./playground.js";
 import { addNovelty, rankSuggestions } from "./ranker.js";
 
+const DEFAULT_MODEL = "gpt-6-luna";
 const DEFAULT_MODEL_TIMEOUT_MS = 12_000;
 const DEFAULT_REQUEST_LIMIT_BYTES = 64 * 1024;
 const MAX_CACHE_ENTRIES = 256;
@@ -10,11 +15,67 @@ const MAX_PROMPT_LENGTH = 20_000;
 const MAX_CONTEXT_LENGTH = 20_000;
 const MAX_SUGGESTION_LENGTH = 4_000;
 
-function positiveInteger(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
+function parseBoundedInteger(value, fallback, minimum, maximum = Number.MAX_SAFE_INTEGER) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) {
+    return fallback;
+  }
   const parsed = Number(value);
-  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= maximum
+  return Number.isSafeInteger(parsed) && parsed >= minimum && parsed <= maximum
     ? parsed
     : fallback;
+}
+
+function positiveInteger(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
+  return parseBoundedInteger(value, fallback, 1, maximum);
+}
+
+function nonNegativeInteger(value, fallback, maximum = Number.MAX_SAFE_INTEGER) {
+  return parseBoundedInteger(value, fallback, 0, maximum);
+}
+
+export function loadDotEnv(filePath = path.resolve(process.cwd(), ".env"), targetEnv = process.env) {
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return false;
+  }
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+
+    const normalized = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const eqIndex = normalized.indexOf("=");
+    if (eqIndex <= 0) continue;
+
+    const key = normalized.slice(0, eqIndex).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || targetEnv[key] !== undefined) {
+      continue;
+    }
+
+    let value = normalized.slice(eqIndex + 1).trim();
+    if (
+      (value.startsWith("\"") && value.endsWith("\"") && value.length >= 2)
+      || (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const commentIndex = value.search(/\s+#/);
+      if (commentIndex >= 0) value = value.slice(0, commentIndex).trim();
+    }
+
+    targetEnv[key] = value;
+  }
+
+  return true;
+}
+
+function resolveRuntimeConfig(env = {}) {
+  const apiKey = String(env.OPENAI_API_KEY || "").trim();
+  const mode = apiKey ? "live" : "mock";
+  const model = apiKey ? (String(env.COMMANDER_MODEL || "").trim() || DEFAULT_MODEL) : "mock";
+  return { apiKey, mode, model };
 }
 
 function allowedOrigins(env) {
@@ -26,21 +87,41 @@ function allowedOrigins(env) {
   );
 }
 
-function sendJson(res, status, body, origin) {
+function isSameOriginRequest(req, requestOrigin) {
+  const host = req.headers.host;
+  return Boolean(requestOrigin && host && requestOrigin === `http://${host}`);
+}
+
+function sendJson(res, status, body, origin, extraHeaders = {}, headOnly = false) {
+  if (res.writableEnded) return;
   const headers = {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
-    "x-content-type-options": "nosniff"
+    "x-content-type-options": "nosniff",
+    ...extraHeaders
   };
   if (origin) {
     headers["access-control-allow-origin"] = origin;
     headers.vary = "Origin";
-    headers["access-control-allow-methods"] = "POST, OPTIONS";
+    headers["access-control-allow-methods"] = "GET, POST, OPTIONS";
     headers["access-control-allow-headers"] = "content-type";
     headers["access-control-max-age"] = "600";
   }
   res.writeHead(status, headers);
-  res.end(status === 204 ? undefined : JSON.stringify(body));
+  res.end(status === 204 || headOnly ? undefined : JSON.stringify(body));
+}
+
+function sendHtml(res, status, html, headOnly = false) {
+  if (res.writableEnded) return;
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'"
+  });
+  res.end(headOnly ? undefined : html);
 }
 
 class RequestError extends Error {
@@ -73,7 +154,7 @@ async function readJsonBody(req, maxBytes) {
   return parsed;
 }
 
-function validateModelResult(result) {
+export function validateModelResult(result) {
   if (!result || typeof result.text !== "string") {
     throw new Error("Invalid model result");
   }
@@ -88,25 +169,39 @@ function validateModelResult(result) {
   return { text, score: result.score };
 }
 
-async function callModel(agent, promptPartial, context, env) {
-  if (!env.OPENAI_API_KEY) {
-    return {
-      text: `[mock:${agent.id}] Improve this prompt: ${promptPartial}`,
-      score: 0.5
-    };
+export function extractJson(text) {
+  if (typeof text !== "string") throw new Error("Model did not return text");
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start < 0 || end < start) throw new Error("Model did not return JSON");
+  const parsed = JSON.parse(cleaned.slice(start, end + 1));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Model did not return a JSON object");
+  }
+  return parsed;
+}
+
+export async function callModel(agent, promptPartial, context, env, { cursorIndex, fetchImpl = fetch } = {}) {
+  const { apiKey, model } = resolveRuntimeConfig(env);
+  if (!apiKey) {
+    return buildMockSuggestion(agent, promptPartial, context);
   }
 
-  const model = env.COMMANDER_MODEL || "gpt-6";
   const timeoutMs = positiveInteger(env.MODEL_TIMEOUT_MS, DEFAULT_MODEL_TIMEOUT_MS, 120_000);
-  const response = await fetch("https://api.openai.com/v1/responses", {
+  const response = await fetchImpl("https://api.openai.com/v1/responses", {
     method: "POST",
     headers: {
-      authorization: `Bearer ${env.OPENAI_API_KEY}`,
+      authorization: `Bearer ${apiKey}`,
       "content-type": "application/json"
     },
     body: JSON.stringify({
       model,
-      input: buildAgentPrompt(agent, promptPartial, context),
+      input: buildAgentPrompt(agent, promptPartial, context, cursorIndex),
       text: { format: { type: "json_object" } }
     }),
     signal: AbortSignal.timeout(timeoutMs)
@@ -118,18 +213,13 @@ async function callModel(agent, promptPartial, context, env) {
   }
 
   const data = await response.json();
-  const outputText = data.output_text || data.output?.flatMap(item => item.content || []).find(item => item.text)?.text;
+  const outputText = typeof data?.output_text === "string" && data.output_text.trim()
+    ? data.output_text
+    : data?.output
+      ?.flatMap(item => (Array.isArray(item?.content) ? item.content : []))
+      .find(item => typeof item?.text === "string" && item.text.trim())?.text;
   const parsed = extractJson(outputText);
   return validateModelResult({ text: parsed.text, score: parsed.score });
-}
-
-function extractJson(text) {
-  if (typeof text !== "string") throw new Error("Model did not return text");
-  const cleaned = text.replace(/^\x60\x60\x60json\s*/i, "").replace(/\x60\x60\x60$/i, "").trim();
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-  if (start < 0 || end < start) throw new Error("Model did not return JSON");
-  return JSON.parse(cleaned.slice(start, end + 1));
 }
 
 function pruneCache(cache, now) {
@@ -141,26 +231,45 @@ function pruneCache(cache, now) {
   }
 }
 
-async function buildSuggestions({ promptPartial, context, maxSuggestions, env, cache, modelCall }) {
-  const key = JSON.stringify({ promptPartial, context, maxSuggestions });
+async function buildSuggestions({
+  promptPartial,
+  context,
+  cursorIndex,
+  maxSuggestions,
+  env,
+  cache,
+  modelCall,
+  fetchImpl
+}) {
+  const { mode, model } = resolveRuntimeConfig(env);
+  const effectiveCursor = Number.isSafeInteger(cursorIndex) && cursorIndex < promptPartial.length
+    ? cursorIndex
+    : null;
+  const key = JSON.stringify({ mode, model, promptPartial, context, maxSuggestions, cursorIndex: effectiveCursor });
   const now = Date.now();
-  const ttl = positiveInteger(env.CACHE_TTL_MS, 60_000, 3_600_000);
-  const cached = cache.get(key);
-  if (cached && cached.expires > now) {
-    // Refresh insertion order to provide bounded LRU behavior.
-    cache.delete(key);
-    cache.set(key, cached);
-    return { ...cached.value, cached: true };
+  const ttl = nonNegativeInteger(env.CACHE_TTL_MS, 60_000, 3_600_000);
+
+  if (ttl > 0) {
+    const cached = cache.get(key);
+    if (cached && cached.expires > now) {
+      // Refresh insertion order to provide bounded LRU behavior.
+      cache.delete(key);
+      cache.set(key, cached);
+      return { ...cached.value, cached: true };
+    }
+    if (cached) cache.delete(key);
   }
-  if (cached) cache.delete(key);
 
   const agents = AGENTS.slice(0, maxSuggestions);
   const results = await Promise.allSettled(
     agents.map(async agent => {
-      const raw = await modelCall(agent, promptPartial, context, env);
+      const raw = await modelCall(agent, promptPartial, context, env, {
+        cursorIndex: effectiveCursor ?? undefined,
+        fetchImpl
+      });
       const result = validateModelResult(raw);
       return {
-        id: `${agent.id}-${crypto.randomUUID()}`,
+        id: `${agent.id}-${randomUUID()}`,
         text: result.text,
         score: result.score,
         type: agent.type,
@@ -178,21 +287,25 @@ async function buildSuggestions({ promptPartial, context, maxSuggestions, env, c
   const ranked = rankSuggestions(addNovelty(suggestions, promptPartial), maxSuggestions);
   const value = {
     suggestions: ranked,
-    model: env.OPENAI_API_KEY ? (env.COMMANDER_MODEL || "gpt-6") : "mock",
-    mode: env.OPENAI_API_KEY ? "live" : "mock",
+    model,
+    mode,
     degraded: failedAgents > 0,
     failed_agents: failedAgents,
     cached: false
   };
 
-  pruneCache(cache, now);
-  cache.set(key, { value, expires: now + ttl });
+  // Avoid caching degraded partial responses so transient provider errors recover on retry.
+  if (ttl > 0 && failedAgents === 0) {
+    pruneCache(cache, now);
+    cache.set(key, { value, expires: now + ttl });
+  }
   return value;
 }
 
 export function createServer({
   env = process.env,
   modelCall = callModel,
+  fetchImpl = fetch,
   requestLimitBytes = DEFAULT_REQUEST_LIMIT_BYTES
 } = {}) {
   const cache = new Map();
@@ -201,27 +314,142 @@ export function createServer({
   const server = http.createServer(async (req, res) => {
     const requestOrigin = req.headers.origin;
     const permittedOrigin = requestOrigin && origins.has(requestOrigin) ? requestOrigin : null;
-
-    if (req.method === "OPTIONS") {
-      if (requestOrigin && !permittedOrigin) {
-        return sendJson(res, 403, { error: "Origin is not allowed" });
-      }
-      return sendJson(res, 204, {}, permittedOrigin);
-    }
-    if (req.method !== "POST" || req.url !== "/api/suggest") {
-      return sendJson(res, 404, { error: "Not found" }, permittedOrigin);
-    }
-    if (requestOrigin && !permittedOrigin) {
-      return sendJson(res, 403, { error: "Origin is not allowed" });
-    }
-    if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
-      return sendJson(res, 415, { error: "Content-Type must be application/json" }, permittedOrigin);
-    }
+    const originAllowed = !requestOrigin || Boolean(permittedOrigin) || isSameOriginRequest(req, requestOrigin);
 
     try {
+      let pathname;
+      try {
+        pathname = new URL(req.url || "/", "http://localhost").pathname;
+      } catch {
+        return sendJson(res, 400, { error: "Invalid request URL" });
+      }
+
+      if (req.method === "OPTIONS") {
+        if (!originAllowed) {
+          return sendJson(res, 403, { error: "Origin is not allowed" });
+        }
+        const allow = pathname === "/api/suggest" ? "POST, OPTIONS" : "GET, HEAD, OPTIONS";
+        return sendJson(res, 204, {}, permittedOrigin, { allow });
+      }
+
+      if (pathname === "/health" || pathname === "/api/health") {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          return sendJson(
+            res,
+            405,
+            { error: "Method not allowed. Use GET /health." },
+            permittedOrigin,
+            { allow: "GET, HEAD, OPTIONS" }
+          );
+        }
+        if (!originAllowed) {
+          return sendJson(res, 403, { error: "Origin is not allowed" });
+        }
+        const { mode, model } = resolveRuntimeConfig(env);
+        return sendJson(
+          res,
+          200,
+          {
+            status: "ok",
+            mode,
+            model,
+            agents: AGENTS.map(agent => ({ id: agent.id, type: agent.type })),
+            endpoints: {
+              playground: "GET /",
+              health: "GET /health",
+              suggest: "POST /api/suggest"
+            }
+          },
+          permittedOrigin,
+          {},
+          req.method === "HEAD"
+        );
+      }
+
+      if (pathname === "/") {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          return sendJson(
+            res,
+            405,
+            { error: "Method not allowed. Use GET / or POST /api/suggest." },
+            permittedOrigin,
+            { allow: "GET, HEAD, OPTIONS" }
+          );
+        }
+        const { mode, model } = resolveRuntimeConfig(env);
+        const accept = String(req.headers.accept || "").toLowerCase();
+        if (accept.includes("application/json") && !accept.includes("text/html")) {
+          return sendJson(
+            res,
+            200,
+            {
+              name: "Commander",
+              mode,
+              model,
+              agents: AGENTS.map(agent => ({ id: agent.id, type: agent.type })),
+              endpoints: {
+                playground: "GET /",
+                health: "GET /health",
+                suggest: "POST /api/suggest"
+              },
+              example: {
+                method: "POST",
+                path: "/api/suggest",
+                body: {
+                  promptPartial: "build me a portfolio website for",
+                  max_suggestions: 5
+                }
+              }
+            },
+            permittedOrigin,
+            {},
+            req.method === "HEAD"
+          );
+        }
+        return sendHtml(
+          res,
+          200,
+          renderPlaygroundHtml({ mode, model, agents: AGENTS }),
+          req.method === "HEAD"
+        );
+      }
+
+      if (pathname !== "/api/suggest") {
+        return sendJson(
+          res,
+          404,
+          {
+            error: "Not found",
+            endpoints: {
+              playground: "GET /",
+              health: "GET /health",
+              suggest: "POST /api/suggest"
+            }
+          },
+          permittedOrigin
+        );
+      }
+
+      if (req.method !== "POST") {
+        return sendJson(
+          res,
+          405,
+          { error: "Method not allowed. Use POST /api/suggest with a JSON body." },
+          permittedOrigin,
+          { allow: "POST, OPTIONS" }
+        );
+      }
+      if (!originAllowed) {
+        return sendJson(res, 403, { error: "Origin is not allowed" });
+      }
+      if (!String(req.headers["content-type"] || "").toLowerCase().startsWith("application/json")) {
+        return sendJson(res, 415, { error: "Content-Type must be application/json" }, permittedOrigin);
+      }
+
       const body = await readJsonBody(req, requestLimitBytes);
       const promptPartial = body.promptPartial;
       const context = body.context ?? "";
+      const cursorIndex = body.cursorIndex;
       const maxSuggestions = body.max_suggestions ?? positiveInteger(env.MAX_SUGGESTIONS, 5, AGENTS.length);
 
       if (typeof promptPartial !== "string" || !promptPartial.trim()) {
@@ -233,17 +461,27 @@ export function createServer({
       if (typeof context !== "string" || context.length > MAX_CONTEXT_LENGTH) {
         throw new RequestError(400, "context must be text of at most 20000 characters");
       }
+      if (
+        cursorIndex !== undefined
+        && (!Number.isSafeInteger(cursorIndex) || cursorIndex < 0 || cursorIndex > MAX_PROMPT_LENGTH)
+      ) {
+        throw new RequestError(400, `cursorIndex must be an integer from 0 to ${MAX_PROMPT_LENGTH}`);
+      }
       if (!Number.isSafeInteger(maxSuggestions) || maxSuggestions < 1 || maxSuggestions > AGENTS.length) {
         throw new RequestError(400, `max_suggestions must be an integer from 1 to ${AGENTS.length}`);
       }
 
+      const trimmedPrompt = promptPartial.trim();
+      const clampedCursor = cursorIndex === undefined ? undefined : Math.min(cursorIndex, trimmedPrompt.length);
       const result = await buildSuggestions({
-        promptPartial: promptPartial.trim(),
-        context,
+        promptPartial: trimmedPrompt,
+        context: context.trim(),
+        cursorIndex: clampedCursor,
         maxSuggestions,
         env,
         cache,
-        modelCall
+        modelCall,
+        fetchImpl
       });
       return sendJson(res, 200, result, permittedOrigin);
     } catch (error) {
@@ -260,8 +498,31 @@ export function createServer({
   return server;
 }
 
-const server = createServer();
-const port = positiveInteger(process.env.PORT, 3000, 65_535);
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  server.listen(port, () => console.log(`Commander listening on http://localhost:${port}`));
+const isMain = Boolean(
+  process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+);
+
+if (isMain) {
+  const loadedEnv = loadDotEnv();
+  const host = String(process.env.HOST || "127.0.0.1").trim() || "127.0.0.1";
+  const port = positiveInteger(process.env.PORT, 3000, 65_535);
+  const { mode, model } = resolveRuntimeConfig(process.env);
+  const server = createServer({ env: process.env });
+
+  server.listen(port, host, () => {
+    const displayHost = host === "127.0.0.1" || host === "0.0.0.0" ? "localhost" : host;
+    console.log(`Commander listening on http://${host}:${port} (playground: http://${displayHost}:${port}/)`);
+    console.log(
+      mode === "mock"
+        ? `Mode: mock${loadedEnv ? " (loaded .env)" : ""} — set OPENAI_API_KEY to enable live OpenAI Responses API calls`
+        : `Mode: live (model: ${model})${loadedEnv ? " (loaded .env)" : ""}`
+    );
+    console.log("Endpoints: GET / | GET /health | POST /api/suggest");
+  });
+
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
