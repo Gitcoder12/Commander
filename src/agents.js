@@ -36,6 +36,57 @@ export const AGENTS = [
   }
 ];
 
-export function buildAgentPrompt(agent, promptPartial, context = "") {
-  return `You are the ${agent.id} agent inside Commander, a prompt-improvement engine.\n\nTASK:\n${agent.instruction}\n\nUSER PROMPT:\n${promptPartial}\n\nCONTEXT:\n${context || "None provided."}\n\nRULES:\n- Keep the user's intent intact.\n- Do not fabricate facts, requirements, tools, or constraints.\n- Be concise and useful.\n- Return exactly one suggestion.\n- Return ONLY valid JSON in this shape: {"text":"...","score":0.0}\n- score must be between 0 and 1.\n`;
+export function buildAgentPrompt(agent, promptPartial, context = "", cursorIndex) {
+  const cleanContext = String(context || "").trim() || "None provided.";
+  const hasMidPromptCursor = Number.isSafeInteger(cursorIndex)
+    && cursorIndex >= 0
+    && cursorIndex < promptPartial.length;
+  const cursorBlock = hasMidPromptCursor
+    ? `\nCURSOR POSITION:\nIndex ${cursorIndex} of ${promptPartial.length} (before: "${promptPartial.slice(0, cursorIndex)}" | after: "${promptPartial.slice(cursorIndex)}")\n`
+    : "";
+
+  return `You are the ${agent.id} agent inside Commander, a prompt-improvement engine.\n\nTASK:\n${agent.instruction}\n\nUSER PROMPT:\n${promptPartial}\n${cursorBlock}\nCONTEXT:\n${cleanContext}\n\nRULES:\n- Keep the user's intent intact.\n- Do not fabricate facts, requirements, tools, or constraints.\n- Be concise and useful.\n- Return exactly one suggestion.\n- Return ONLY valid JSON in this shape: {"text":"...","score":0.0}\n- score must be between 0 and 1.\n`;
 }
+
+export function buildMockSuggestion(agent, promptPartial, context = "") {
+  const cleanPrompt = String(promptPartial || "").trim();
+  const cleanContext = String(context || "").trim();
+  const contextNote = cleanContext ? ` Context: ${cleanContext}.` : "";
+
+  const templates = {
+    finisher: {
+      text: `[mock:finisher] ${cleanPrompt} — include clear requirements, scope, and an actionable result.${contextNote}`,
+      score: 0.86
+    },
+    expander: {
+      text: `[mock:expander] ${cleanPrompt}. Specify target audience, key constraints, edge cases, and expected deliverables.${contextNote}`,
+      score: 0.82
+    },
+    clarifier: {
+      text: `[mock:clarifier] Before starting "${cleanPrompt}", what is the main constraint (budget, stack, audience, or deadline)?`,
+      score: 0.78
+    },
+    critic: {
+      text: `[mock:critic] Potential ambiguity in "${cleanPrompt}": define success criteria and what should be excluded to avoid generic output.`,
+      score: 0.75
+    },
+    formatter: {
+      text: `[mock:formatter] Return the answer for "${cleanPrompt}" as a concise summary, followed by a bulleted checklist and a ready-to-use example.`,
+      score: 0.73
+    },
+    stepper: {
+      text: `[mock:stepper] Break "${cleanPrompt}" into 4 steps: 1) clarify goals, 2) outline structure, 3) draft core solution, 4) verify edge cases.`,
+      score: 0.70
+    },
+    persona: {
+      text: `[mock:persona] Act as a senior specialist reviewing "${cleanPrompt}" and prioritize practical trade-offs over boilerplate.${contextNote}`,
+      score: 0.66
+    }
+  };
+
+  return templates[agent.id] || {
+    text: `[mock:${agent.id}] Improve this prompt: ${cleanPrompt}`,
+    score: 0.5
+  };
+}
+
